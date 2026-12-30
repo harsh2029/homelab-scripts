@@ -1,15 +1,22 @@
 import configparser
 import importlib.util
+import json
 import smtplib
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, Mock, patch
 
-import send_email
+MAILER_SCRIPT = Path(__file__).with_name("send-email.py")
+MAILER_SPEC = importlib.util.spec_from_file_location("send_email", MAILER_SCRIPT)
+send_email = importlib.util.module_from_spec(MAILER_SPEC)
+MAILER_SPEC.loader.exec_module(send_email)
 
-
-SCRIPT = Path(__file__).with_name("filebrowser-quantum-api.py")
+SCRIPT = (
+    Path(__file__).parent.parent
+    / "filebrowser-quantum"
+    / "filebrowser-quantum-api.py"
+)
 SPEC = importlib.util.spec_from_file_location("filebrowser_quantum_api", SCRIPT)
 filebrowser = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(filebrowser)
@@ -181,10 +188,14 @@ class FileBrowserConfigTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Invalid category destination"):
                 filebrowser.read_config(config_path)
 
-    @patch.object(filebrowser.requests, "patch")
-    def test_copy_uses_configured_url_and_token(self, patch_request):
-        response = Mock(status_code=200)
-        patch_request.return_value = response
+    @patch.object(filebrowser.urllib.request, "urlopen")
+    def test_copy_uses_configured_url_and_token(self, urlopen):
+        response = MagicMock()
+        response.status = 200
+        response.headers.get_content_charset.return_value = "utf-8"
+        response.read.return_value = b"copied"
+        response.__enter__.return_value = response
+        urlopen.return_value = response
 
         result = filebrowser.copy_item(
             "downloads",
@@ -195,15 +206,54 @@ class FileBrowserConfigTests(unittest.TestCase):
             to_source="nas",
         )
 
-        self.assertIs(result, response)
+        self.assertEqual(result, (200, "copied"))
+        request = urlopen.call_args.args[0]
         self.assertEqual(
-            patch_request.call_args.args[0],
+            request.full_url,
             "https://files.example.test/api/resources",
         )
+        self.assertEqual(request.get_method(), "PATCH")
         self.assertEqual(
-            patch_request.call_args.kwargs["headers"]["Authorization"],
+            request.get_header("Authorization"),
             "Bearer test-token",
         )
+        self.assertEqual(
+            request.get_header("Content-type"),
+            "application/json",
+        )
+        self.assertEqual(
+            json.loads(request.data),
+            {
+                "action": "copy",
+                "items": [{
+                    "fromSource": "downloads",
+                    "fromPath": "/movie.mkv",
+                    "toSource": "nas",
+                    "toPath": "/video/Movies",
+                }],
+                "overwrite": False,
+                "rename": False,
+            },
+        )
+        self.assertEqual(urlopen.call_args.kwargs["timeout"], 300)
+
+    @patch.object(filebrowser.urllib.request, "urlopen")
+    def test_copy_reports_conflicting_destination(self, urlopen):
+        urlopen.side_effect = filebrowser.urllib.error.HTTPError(
+            "https://files.example.test/api/resources",
+            409,
+            "Conflict",
+            None,
+            None,
+        )
+        with self.assertRaisesRegex(RuntimeError, "destination exists"):
+            filebrowser.copy_item(
+                "downloads",
+                "/movie.mkv",
+                "/video/Movies",
+                "https://files.example.test",
+                "test-token",
+            )
 
 
 class CopyNotificationTests(unittest.TestCase):
@@ -229,7 +279,7 @@ class CopyNotificationTests(unittest.TestCase):
         self.default_config.stop()
         self.temp_dir.cleanup()
 
-    @patch.object(filebrowser, "copy_item", return_value=Mock(status_code=200, text="ok"))
+    @patch.object(filebrowser, "copy_item", return_value=(200, "ok"))
     def test_uses_config_path_override(self, copy_item):
         config_path = Path(self.temp_dir.name) / "custom.ini"
         config_path.write_text(
@@ -259,7 +309,7 @@ class CopyNotificationTests(unittest.TestCase):
     @patch.object(filebrowser, "send_copy_report")
     @patch.object(filebrowser, "copy_item")
     def test_emails_copy_response_after_success(self, copy_item, send_report):
-        copy_item.return_value = Mock(status_code=200, text="copied")
+        copy_item.return_value = (200, "copied")
 
         with patch("sys.stdout"):
             status = filebrowser.main(
@@ -274,7 +324,7 @@ class CopyNotificationTests(unittest.TestCase):
         self.assertIn("Response: copied", body)
 
     @patch.object(filebrowser, "send_copy_report")
-    @patch.object(filebrowser, "copy_item", return_value=Mock(status_code=200, text="ok"))
+    @patch.object(filebrowser, "copy_item", return_value=(200, "ok"))
     def test_does_not_send_email_without_flag(self, copy_item, send_report):
         with patch("sys.stdout"):
             status = filebrowser.main(["downloads/movie.mkv", "Movies"])
@@ -283,7 +333,7 @@ class CopyNotificationTests(unittest.TestCase):
         send_report.assert_not_called()
 
     @patch.object(filebrowser, "send_copy_report")
-    @patch.object(filebrowser, "copy_item", return_value=Mock(status_code=200, text="ok"))
+    @patch.object(filebrowser, "copy_item", return_value=(200, "ok"))
     def test_accepts_custom_email_script_path(self, copy_item, send_report):
         custom_script = "/opt/tools/send_email.py"
         with patch("sys.stdout"):
@@ -326,8 +376,21 @@ class CopyNotificationTests(unittest.TestCase):
         self.assertEqual(subject, "FileBrowser copy failed")
         self.assertIn("Error: copy rejected", body)
 
+    @patch.object(
+        filebrowser.urllib.request,
+        "urlopen",
+        side_effect=filebrowser.urllib.error.URLError("offline"),
+    )
+    def test_reports_url_errors_as_copy_failures(self, urlopen):
+        with patch("sys.stderr") as stderr:
+            status = filebrowser.main(["downloads/movie.mkv", "Movies"])
+
+        self.assertEqual(status, 1)
+        error_output = "".join(call.args[0] for call in stderr.write.call_args_list)
+        self.assertIn("Copy failed:", error_output)
+
     @patch.object(filebrowser, "send_copy_report", side_effect=RuntimeError("SMTP down"))
-    @patch.object(filebrowser, "copy_item", return_value=Mock(status_code=200, text="ok"))
+    @patch.object(filebrowser, "copy_item", return_value=(200, "ok"))
     def test_returns_failure_when_success_notification_cannot_be_sent(
         self, copy_item, send_report
     ):

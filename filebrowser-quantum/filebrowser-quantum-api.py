@@ -2,13 +2,14 @@
 """Copy a completed qBittorrent download to its category folder in FileBrowser."""
 import argparse
 import configparser
+import json
 import subprocess
 import sys
+import urllib.error
+import urllib.request
 from pathlib import Path
 from pathlib import PurePosixPath
 from urllib.parse import urlsplit
-
-import requests
 
 DEFAULT_CONFIG = Path(__file__).with_name("filebrowser.ini")
 EMAIL_SCRIPT = Path(__file__).parent.parent / "notify-email" / "send-email.py"
@@ -77,16 +78,27 @@ def copy_item(source, from_path, to_path, base_url, token,
         "overwrite": overwrite,
         "rename": rename,
     }
-    resp = requests.patch(
+    request = urllib.request.Request(
         f"{base_url}/api/resources",
-        json=payload,
-        headers={"Authorization": f"Bearer {token}"},
-        timeout=300,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+        },
+        method="PATCH",
     )
-    if resp.status_code == 409:
-        raise RuntimeError("Conflict: destination exists; no files were overwritten.")
-    resp.raise_for_status()
-    return resp
+    try:
+        with urllib.request.urlopen(request, timeout=300) as response:
+            charset = response.headers.get_content_charset() or "utf-8"
+            response_text = response.read().decode(charset, errors="replace")
+            return response.status, response_text
+    except urllib.error.HTTPError as error:
+        if error.code == 409:
+            error.close()
+            raise RuntimeError(
+                "Conflict: destination exists; no files were overwritten."
+            ) from error
+        raise
 
 
 def send_copy_report(email_script, subject, body):
@@ -140,7 +152,6 @@ def main(argv=None):
     if args.email_script and not args.notify_email:
         parser.error("--email-script requires --notify-email")
 
-    response = None
     copy_error = None
     destination = None
     try:
@@ -153,7 +164,7 @@ def main(argv=None):
                 f"Unknown category {args.category!r}; expected one of: {valid_categories}"
             )
         to_source, to_path = split_destination(destination)
-        response = copy_item(
+        response_status, response_text = copy_item(
             source,
             from_path,
             to_path,
@@ -164,22 +175,22 @@ def main(argv=None):
     except (
         configparser.Error,
         OSError,
+        urllib.error.URLError,
         ValueError,
         RuntimeError,
-        requests.RequestException,
     ) as error:
         print(f"Copy failed: {error}", file=sys.stderr)
         copy_error = error
 
     if copy_error is None:
-        print(response.status_code, response.text)
+        print(response_status, response_text)
         report = (
             "Copy completed successfully.\n"
             f"Content path: {args.content_path}\n"
             f"Category: {args.category}\n"
             f"Destination: {destination}\n"
-            f"HTTP status: {response.status_code}\n"
-            f"Response: {response.text or '(empty response)'}\n"
+            f"HTTP status: {response_status}\n"
+            f"Response: {response_text or '(empty response)'}\n"
         )
         subject = "FileBrowser copy succeeded"
     else:
