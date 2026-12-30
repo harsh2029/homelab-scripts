@@ -22,6 +22,17 @@ filebrowser = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(filebrowser)
 
 
+def qbt_args(content_path, save_path, category="Movies"):
+    return [
+        "--content-path",
+        content_path,
+        "--save-path",
+        save_path,
+        "--category",
+        category,
+    ]
+
+
 class ReadSettingsTests(unittest.TestCase):
     def test_missing_config_is_reported(self):
         with self.assertRaises(FileNotFoundError):
@@ -145,12 +156,13 @@ class FileBrowserConfigTests(unittest.TestCase):
     def test_reads_url_token_and_case_sensitive_category_mappings(self):
         contents = (
             "[filebrowser]\nurl = https://files.example.test/\ntoken = test-token\n"
+            "[source]\n/data = nas\n"
             "[categories]\nMovies = nas/video/Movies\nVRP = nas/data/vrp\n"
         )
         with tempfile.TemporaryDirectory() as directory:
             config_path = self.write_config(directory, contents)
 
-            base_url, token, categories = filebrowser.read_config(config_path)
+            base_url, token, categories, sources = filebrowser.read_config(config_path)
 
         self.assertEqual(base_url, "https://files.example.test")
         self.assertEqual(token, "test-token")
@@ -158,14 +170,25 @@ class FileBrowserConfigTests(unittest.TestCase):
             categories,
             {"Movies": "nas/video/Movies", "VRP": "nas/data/vrp"},
         )
+        self.assertEqual(
+            sources,
+            {
+                filebrowser.PurePosixPath("/data"): (
+                    "nas",
+                    filebrowser.PurePosixPath("/"),
+                )
+            },
+        )
 
     def test_rejects_invalid_url_and_empty_token(self):
         invalid_url = (
             "[filebrowser]\nurl = not-a-url\ntoken = test-token\n"
+            "[source]\n/data = nas\n"
             "[categories]\nMovies = nas/video/Movies\n"
         )
         empty_token = (
             "[filebrowser]\nurl = https://files.example.test\ntoken =  \n"
+            "[source]\n/data = nas\n"
             "[categories]\nMovies = nas/video/Movies\n"
         )
         with tempfile.TemporaryDirectory() as directory:
@@ -180,12 +203,36 @@ class FileBrowserConfigTests(unittest.TestCase):
     def test_rejects_invalid_category_destinations(self):
         contents = (
             "[filebrowser]\nurl = https://files.example.test\ntoken = test-token\n"
+            "[source]\n/data = nas\n"
             "[categories]\nMovies = nas/../video\n"
         )
         with tempfile.TemporaryDirectory() as directory:
             config_path = self.write_config(directory, contents)
 
             with self.assertRaisesRegex(ValueError, "Invalid category destination"):
+                filebrowser.read_config(config_path)
+
+    def test_rejects_invalid_source_mappings(self):
+        contents = (
+            "[filebrowser]\nurl = https://files.example.test\ntoken = test-token\n"
+            "[source]\ndata = nas/../downloads\n"
+            "[categories]\nMovies = nas/video/Movies\n"
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            config_path = self.write_config(directory, contents)
+
+            with self.assertRaisesRegex(ValueError, "Invalid container source path"):
+                filebrowser.read_config(config_path)
+
+        contents = (
+            "[filebrowser]\nurl = https://files.example.test\ntoken = test-token\n"
+            "[source]\n/data = nas/../downloads\n"
+            "[categories]\nMovies = nas/video/Movies\n"
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            config_path = self.write_config(directory, contents)
+
+            with self.assertRaisesRegex(ValueError, "Invalid FileBrowser source mapping"):
                 filebrowser.read_config(config_path)
 
     @patch.object(filebrowser.urllib.request, "urlopen")
@@ -264,6 +311,8 @@ class CopyNotificationTests(unittest.TestCase):
             "[filebrowser]\n"
             "url = https://files.example.test\n"
             "token = test-token\n"
+            "[source]\n"
+            "/data = nas\n"
             "[categories]\n"
             "Movies = nas/video/Movies\n"
             "Series = nas/video/Series\n"
@@ -286,6 +335,8 @@ class CopyNotificationTests(unittest.TestCase):
             "[filebrowser]\n"
             "url = https://alternate.example.test\n"
             "token = alternate-token\n"
+            "[source]\n"
+            "/data = alternate\n"
             "[categories]\n"
             "Movies = alternate/video/Movies\n"
         )
@@ -295,16 +346,97 @@ class CopyNotificationTests(unittest.TestCase):
                 [
                     "--config",
                     str(config_path),
-                    "downloads/movie.mkv",
-                    "Movies",
+                    *qbt_args("/data/movie.mkv", "/data"),
                 ]
             )
 
         self.assertEqual(status, 0)
-        self.assertEqual(copy_item.call_args.args[2], "/video/Movies")
+        self.assertEqual(copy_item.call_args.args[0], "alternate")
+        self.assertEqual(copy_item.call_args.args[1], "/movie.mkv")
+        self.assertEqual(copy_item.call_args.args[2], "/video/Movies/movie.mkv")
         self.assertEqual(copy_item.call_args.args[3], "https://alternate.example.test")
         self.assertEqual(copy_item.call_args.args[4], "alternate-token")
         self.assertEqual(copy_item.call_args.kwargs["to_source"], "alternate")
+
+    @patch.object(filebrowser, "copy_item", return_value=(200, "ok"))
+    def test_copies_source_directory_into_named_destination(self, copy_item):
+        content_path = "/data/Big Buck Bunny"
+        with patch("sys.stdout"):
+            status = filebrowser.main(
+                qbt_args(content_path, "/data")
+            )
+
+        self.assertEqual(status, 0)
+        self.assertEqual(copy_item.call_args.args[0], "nas")
+        self.assertEqual(copy_item.call_args.args[1], "/Big Buck Bunny")
+        self.assertEqual(
+            copy_item.call_args.args[2], "/video/Movies/Big Buck Bunny"
+        )
+
+    @patch.object(filebrowser, "copy_item", return_value=(200, "ok"))
+    def test_copies_single_file_into_category(self, copy_item):
+        filename = "ubuntu-26.04.1-live-server-amd64.iso"
+        with patch("sys.stdout"):
+            status = filebrowser.main(
+                qbt_args(f"/data/{filename}", "/data")
+            )
+
+        self.assertEqual(status, 0)
+        self.assertEqual(copy_item.call_args.args[0], "nas")
+        self.assertEqual(copy_item.call_args.args[1], f"/{filename}")
+        self.assertEqual(
+            copy_item.call_args.args[2], f"/video/Movies/{filename}"
+        )
+
+    @patch.object(filebrowser, "copy_item", return_value=(200, "ok"))
+    def test_preserves_nested_paths_beneath_save_path(self, copy_item):
+        content_path = "/data/subfolder/path1"
+        with patch("sys.stdout"):
+            status = filebrowser.main(
+                qbt_args(content_path, "/data")
+            )
+
+        self.assertEqual(status, 0)
+        self.assertEqual(copy_item.call_args.args[1], "/subfolder/path1")
+        self.assertEqual(copy_item.call_args.args[2], "/video/Movies/subfolder/path1")
+
+    @patch.object(filebrowser, "copy_item", return_value=(200, "ok"))
+    def test_source_path_includes_save_path_relative_to_mapped_root(self, copy_item):
+        content_path = "/data/Season/Show"
+        with patch("sys.stdout"):
+            status = filebrowser.main(
+                qbt_args(content_path, "/data/Season")
+            )
+
+        self.assertEqual(status, 0)
+        self.assertEqual(copy_item.call_args.args[1], "/Season/Show")
+        self.assertEqual(copy_item.call_args.args[2], "/video/Movies/Show")
+
+    @patch.object(filebrowser, "copy_item")
+    def test_rejects_content_path_outside_save_path(self, copy_item):
+        with patch("sys.stderr"):
+            status = filebrowser.main(
+                qbt_args("/data/file.iso", "/other")
+            )
+
+        self.assertEqual(status, 1)
+        copy_item.assert_not_called()
+
+    @patch.object(filebrowser, "copy_item")
+    def test_rejects_save_path_without_source_mapping(self, copy_item):
+        with patch("sys.stderr"):
+            status = filebrowser.main(
+                qbt_args("/unmapped/file.iso", "/unmapped")
+            )
+
+        self.assertEqual(status, 1)
+        copy_item.assert_not_called()
+
+    def test_requires_all_named_qbittorrent_paths(self):
+        with patch("sys.stderr"), self.assertRaises(SystemExit) as error:
+            filebrowser.main([])
+
+        self.assertEqual(error.exception.code, 2)
 
     @patch.object(filebrowser, "send_copy_report")
     @patch.object(filebrowser, "copy_item")
@@ -313,7 +445,7 @@ class CopyNotificationTests(unittest.TestCase):
 
         with patch("sys.stdout"):
             status = filebrowser.main(
-                ["--notify-email", "downloads/movie.mkv", "Movies"]
+                ["--notify-email", *qbt_args("/data/movie.mkv", "/data")]
             )
 
         self.assertEqual(status, 0)
@@ -327,7 +459,7 @@ class CopyNotificationTests(unittest.TestCase):
     @patch.object(filebrowser, "copy_item", return_value=(200, "ok"))
     def test_does_not_send_email_without_flag(self, copy_item, send_report):
         with patch("sys.stdout"):
-            status = filebrowser.main(["downloads/movie.mkv", "Movies"])
+            status = filebrowser.main(qbt_args("/data/movie.mkv", "/data"))
 
         self.assertEqual(status, 0)
         send_report.assert_not_called()
@@ -342,8 +474,7 @@ class CopyNotificationTests(unittest.TestCase):
                     "--notify-email",
                     "--email-script",
                     custom_script,
-                    "downloads/movie.mkv",
-                    "Movies",
+                    *qbt_args("/data/movie.mkv", "/data"),
                 ]
             )
 
@@ -356,8 +487,7 @@ class CopyNotificationTests(unittest.TestCase):
                 [
                     "--email-script",
                     "/opt/tools/send_email.py",
-                    "downloads/movie.mkv",
-                    "Movies",
+                    *qbt_args("/data/movie.mkv", "/data"),
                 ]
             )
 
@@ -368,7 +498,7 @@ class CopyNotificationTests(unittest.TestCase):
     def test_emails_copy_error_after_failure(self, copy_item, send_report):
         with patch("sys.stderr"):
             status = filebrowser.main(
-                ["--notify-email", "downloads/movie.mkv", "Movies"]
+                ["--notify-email", *qbt_args("/data/movie.mkv", "/data")]
             )
 
         self.assertEqual(status, 1)
@@ -383,7 +513,7 @@ class CopyNotificationTests(unittest.TestCase):
     )
     def test_reports_url_errors_as_copy_failures(self, urlopen):
         with patch("sys.stderr") as stderr:
-            status = filebrowser.main(["downloads/movie.mkv", "Movies"])
+            status = filebrowser.main(qbt_args("/data/movie.mkv", "/data"))
 
         self.assertEqual(status, 1)
         error_output = "".join(call.args[0] for call in stderr.write.call_args_list)
@@ -396,7 +526,7 @@ class CopyNotificationTests(unittest.TestCase):
     ):
         with patch("sys.stdout"), patch("sys.stderr"):
             status = filebrowser.main(
-                ["--notify-email", "downloads/movie.mkv", "Movies"]
+                ["--notify-email", *qbt_args("/data/movie.mkv", "/data")]
             )
 
         self.assertEqual(status, 1)

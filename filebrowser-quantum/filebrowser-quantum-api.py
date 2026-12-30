@@ -27,6 +27,10 @@ def read_config(config_path):
         category: destination.strip()
         for category, destination in config.items("categories", raw=True)
     }
+    sources = {
+        container_path.strip(): mapping.strip()
+        for container_path, mapping in config.items("source", raw=True)
+    }
 
     parsed_url = urlsplit(base_url)
     if parsed_url.scheme not in {"http", "https"} or not parsed_url.netloc:
@@ -37,21 +41,40 @@ def read_config(config_path):
         raise ValueError("categories must contain non-empty names and destinations")
     for destination in categories.values():
         split_destination(destination)
+    if not sources or any(not path or not mapping for path, mapping in sources.items()):
+        raise ValueError("source must contain non-empty path mappings")
+    normalized_sources = {}
+    for container_path, mapping in sources.items():
+        container_parts = container_path.split("/")
+        prefix = PurePosixPath(container_path)
+        if (
+            not prefix.is_absolute()
+            or len(container_parts) < 2
+            or any(part in {"", ".", ".."} for part in container_parts[1:])
+        ):
+            raise ValueError(f"Invalid container source path: {container_path}")
+        if prefix in normalized_sources:
+            raise ValueError(f"Duplicate container source path: {container_path}")
+        source, source_path = split_source_mapping(mapping)
+        normalized_sources[prefix] = (source, source_path)
 
-    return base_url, token, categories
+    return base_url, token, categories, normalized_sources
 
 
-def split_source_path(value):
-    """Split a qBittorrent path into a FileBrowser source and source-relative path."""
-    path = PurePosixPath(value)
-    parts = [part for part in path.parts if part not in ("/", "")]
-    if not parts or any(part == ".." for part in parts):
-        raise ValueError(f"Invalid content path: {value}")
-
+def split_source_mapping(value):
+    """Split a FileBrowser source mapping into its source and relative path."""
+    parts = value.split("/")
+    if not parts[0] or any(part in {"", ".", ".."} for part in parts):
+        raise ValueError(f"Invalid FileBrowser source mapping: {value}")
     source, *source_path = parts
-    if not source_path:
-        raise ValueError(f"Content path must be inside a FileBrowser source: {value}")
-    return source, str(PurePosixPath("/", *source_path))
+    return source, PurePosixPath("/", *source_path)
+
+
+def parse_qbittorrent_path(value, name):
+    path = PurePosixPath(value)
+    if not path.is_absolute() or ".." in path.parts:
+        raise ValueError(f"Invalid {name}: {value}")
+    return path
 
 
 def split_destination(value):
@@ -63,6 +86,27 @@ def split_destination(value):
     ):
         raise ValueError(f"Invalid category destination: {value}")
     return parts[0], "/" + "/".join(parts[1:])
+
+
+def map_source_path(item_path, save_path, source_mappings):
+    matching_prefixes = []
+    for prefix in source_mappings:
+        try:
+            save_path.relative_to(prefix)
+        except ValueError:
+            continue
+        matching_prefixes.append(prefix)
+    prefix = max(matching_prefixes, key=lambda path: len(path.parts), default=None)
+    if prefix is None:
+        raise ValueError(f"No FileBrowser source mapping for save path: {save_path}")
+
+    source, source_path = source_mappings[prefix]
+    relative_save_path = save_path.relative_to(prefix)
+    relative_item_path = item_path.relative_to(save_path)
+    relative_path = relative_save_path / relative_item_path
+    if not relative_path.parts:
+        raise ValueError(f"Content path must be inside a mapped source: {item_path}")
+    return source, str(source_path / relative_path)
 
 
 def copy_item(source, from_path, to_path, base_url, token,
@@ -127,12 +171,20 @@ def main(argv=None):
     parser = argparse.ArgumentParser(
         description=__doc__,
         epilog=(
-            'Configure qBittorrent to run: python3 filebrowser-quantum-api.py "%F" "%C" '
+            'Configure qBittorrent to run: python3 filebrowser-quantum-api.py '
+            '--content-path "%F" --save-path "%D" --category "%L" '
             "[--notify-email [--email-script SCRIPT]]"
         ),
     )
-    parser.add_argument("content_path", help="qBittorrent %%F content path")
-    parser.add_argument("category", help="qBittorrent %%C category")
+    parser.add_argument(
+        "-f", "--content-path", required=True, help="qBittorrent %%F content path"
+    )
+    parser.add_argument(
+        "-d", "--save-path", required=True, help="qBittorrent %%D save path"
+    )
+    parser.add_argument(
+        "-l", "--category", required=True, help="qBittorrent %%L category"
+    )
     parser.add_argument(
         "--config",
         default=str(DEFAULT_CONFIG),
@@ -155,15 +207,31 @@ def main(argv=None):
     copy_error = None
     destination = None
     try:
-        base_url, token, category_destinations = read_config(args.config)
+        base_url, token, category_destinations, source_mappings = read_config(
+            args.config
+        )
         destination = category_destinations.get(args.category)
-        source, from_path = split_source_path(args.content_path)
         if destination is None:
             valid_categories = ", ".join(category_destinations)
             raise ValueError(
                 f"Unknown category {args.category!r}; expected one of: {valid_categories}"
             )
+        content_path = parse_qbittorrent_path(args.content_path, "content path")
+        save_path = parse_qbittorrent_path(args.save_path, "save path")
+        try:
+            destination_suffix = content_path.relative_to(save_path)
+        except ValueError as error:
+            raise ValueError(
+                f"Content path {content_path} is outside save path {save_path}"
+            ) from error
+        if not destination_suffix.parts:
+            raise ValueError("Content path must identify an item inside the save path")
+        source, from_path = map_source_path(
+            content_path, save_path, source_mappings
+        )
         to_source, to_path = split_destination(destination)
+        to_path = str(PurePosixPath(to_path) / destination_suffix)
+        destination = f"{to_source}{to_path}"
         response_status, response_text = copy_item(
             source,
             from_path,

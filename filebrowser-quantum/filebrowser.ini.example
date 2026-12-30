@@ -2,6 +2,10 @@
 url = https://files.example.com
 token = replace-with-your-filebrowser-token
 
+[source]
+# qBittorrent mount path = FileBrowser source ID/path
+/data = <filebrowser-source-id>
+
 [categories]
 Movies = <filebrowser-source-id>/Movies
 Music = <filebrowser-source-id>/Music
