@@ -1,0 +1,10 @@
+[smtp]
+host = smtp.example.com
+port = 465
+security = tls
+username = your-smtp-username
+password = replace-with-your-smtp-password
+
+[email]
+sender = sender@example.com
+recipients = recipient@example.com

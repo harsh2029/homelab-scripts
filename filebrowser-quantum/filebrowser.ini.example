@@ -1,0 +1,7 @@
+[filebrowser]
+url = https://files.example.com
+token = replace-with-your-filebrowser-token
+
+[categories]
+Movies = <filebrowser-source-id>/Movies
+Music = <filebrowser-source-id>/Music
