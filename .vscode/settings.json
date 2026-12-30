@@ -1,0 +1,28 @@
+{
+   "python.pythonPath": "${command:python.interpreterPath}",
+
+   "terminal.integrated.env.windows": {
+      "VIRTUAL_ENV": "${workspaceFolder}/.venv",
+      "PATH": "${workspaceFolder}/.venv/Scripts;${env:PATH}"
+   },
+    "terminal.integrated.env.linux": {
+      "VIRTUAL_ENV": "${workspaceFolder}/.venv",
+      "PATH": "${workspaceFolder}/.venv/bin:${env:PATH}"
+    },
+    "editor.renderWhitespace": "all",
+    "python.analysis.exclude": [
+        "**/.venv/**",
+        "**/__pycache__/**"
+    ],
+    "files.watcherExclude": {
+        "**/.venv/**": true,
+        "**/__pycache__/**": true
+    },
+    "search.exclude": {
+        "**/.venv/**": true,
+        "**/__pycache__/**": true
+    },
+    "files.exclude": {
+        "**/__pycache__": true
+    }
+}
