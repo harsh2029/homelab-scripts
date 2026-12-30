@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 import requests
 
 DEFAULT_CONFIG = Path(__file__).with_name("filebrowser.ini")
-EMAIL_SCRIPT = Path(__file__).with_name("send_email.py")
+EMAIL_SCRIPT = Path(__file__).parent.parent / "notify-email" / "send-email.py"
 
 
 def read_config(config_path):
